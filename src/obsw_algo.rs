@@ -8,6 +8,7 @@ use tokio;
 use tokio::sync::RwLock as TRwLock;
 use tokio::time::Instant;
 
+use crate::config::BlimpAlgoConfig;
 use crate::obsw_interface::*;
 use crate::pid::PidRegulator;
 
@@ -116,6 +117,7 @@ struct BlimpPids {
 }
 
 pub struct BlimpMainAlgo {
+    config: BlimpAlgoConfig,
     action_callback: TRwLock<
         Option<
             Arc<
@@ -150,11 +152,12 @@ impl BlimpAlgorithm<BlimpEvent, BlimpAction> for BlimpMainAlgo {
                     // h = (ln p_b - ln p) * R * T / g / M
                     // TODO: Stablize and smoothen
                     // TODO: Allow changing base (sea level) pressure and temperature
-                    let base_pressure: f64 = 101325.0;
-                    let temperature: f64 = 288.15;
+                    // let base_pressure: f64 = 101325.0;
+                    // let temperature: f64 = 288.15;
                     let const_coef: f64 = 29.2718; // R / g / M
-                    inner_state.altitude =
-                        (base_pressure.ln() - press.ln()) * const_coef * temperature;
+                    inner_state.altitude = (self.config.base_pressure.ln() - press.ln())
+                        * const_coef
+                        * self.config.temperature;
                 }
                 BlimpEvent::SensorDataF64(SensorType::MagnetometerHeading, heading) => {
                     inner_state.heading = *heading;
@@ -223,8 +226,10 @@ impl BlimpAlgorithm<BlimpEvent, BlimpAction> for BlimpMainAlgo {
 }
 
 impl BlimpMainAlgo {
-    pub fn new() -> Self {
+    pub fn new(config: BlimpAlgoConfig) -> Self {
         Self {
+            config: config.clone(),
+
             action_callback: TRwLock::new(None),
 
             inner_state: TRwLock::new(BlimpInnerState {
@@ -250,10 +255,22 @@ impl BlimpMainAlgo {
             }),
 
             pids: TRwLock::new(BlimpPids {
-                attitude_pid: PidRegulator::new(0.0, 1.0, 0.15, 3.5, Some(std::f64::consts::PI)),
-                altitude_pid: PidRegulator::new(0.0, 1.0, 0.15, 2.0, None),
-                pitch_pid: PidRegulator::new(0.0, 1.0, 0.15, 2.0, Some(std::f64::consts::PI)),
-                roll_pid: PidRegulator::new(0.0, 2.5, 0.2, 3.0, Some(std::f64::consts::PI)),
+                attitude_pid: PidRegulator::new_from_config(
+                    0.0,
+                    &config.attitude_pid,
+                    Some(std::f64::consts::PI),
+                ),
+                altitude_pid: PidRegulator::new_from_config(0.0, &config.altitude_pid, None),
+                pitch_pid: PidRegulator::new_from_config(
+                    0.0,
+                    &config.pitch_pid,
+                    Some(std::f64::consts::PI),
+                ),
+                roll_pid: PidRegulator::new_from_config(
+                    0.0,
+                    &config.roll_pid,
+                    Some(std::f64::consts::PI),
+                ),
                 previous_step_time: Instant::now(),
             }),
         }
@@ -337,23 +354,26 @@ impl BlimpMainAlgo {
                     (tokio::time::Instant::now() - pids.previous_step_time).as_secs_f64();
 
                 let heading = inner_state.heading;
-                pids.attitude_pid.setpoint -= 1.0 * inner_state.controls.yaw as f64 * delta_time;
+                pids.attitude_pid.setpoint -= self.config.attitude_setpoint_rate
+                    * inner_state.controls.yaw as f64
+                    * delta_time;
                 let attitude_pid_result =
                     Some(pids.attitude_pid.update(heading.clone(), delta_time));
 
                 let altitude = inner_state.altitude;
                 let altitude_pid_result = if inner_state.curr_flight_mode == FlightMode::AltiAtti {
-                    pids.altitude_pid.setpoint -=
-                        0.75 * inner_state.controls.elevation as f64 * delta_time;
+                    pids.altitude_pid.setpoint -= self.config.altitude_setpoint_rate
+                        * inner_state.controls.elevation as f64
+                        * delta_time;
                     Some(pids.altitude_pid.update(altitude.clone(), delta_time))
                 } else {
                     None
                 };
 
-                pids.pitch_pid.setpoint = 0.0;
+                pids.pitch_pid.setpoint = self.config.pitch_setpoint;
                 let pitch_result = pids.pitch_pid.update(inner_state.pitch_roll.0, delta_time);
 
-                pids.roll_pid.setpoint = 0.0;
+                pids.roll_pid.setpoint = self.config.roll_setpoint;
                 let roll_result = pids.roll_pid.update(inner_state.pitch_roll.1, delta_time);
 
                 let mut mdfv = na::Vector3::<f64>::zeros();
@@ -382,7 +402,7 @@ impl BlimpMainAlgo {
         }
 
         self.perform_action(BlimpAction::NavLights(if inner_state.controls.nav_lights {
-            0.5
+            self.config.nav_lights_freq
         } else {
             -1.0
         }))
@@ -449,9 +469,9 @@ impl BlimpMainAlgo {
             let lfv_x = lfvs[i].x;
             let lfv_y = lfvs[i].y;
             let lfv_z = lfvs[i].z;
-            let lfv_xz = (f64::powf(lfv_x, 2.0) + f64::powf(lfv_z, 2.0)).sqrt();
+            // let lfv_xz = (f64::powf(lfv_x, 2.0) + f64::powf(lfv_z, 2.0)).sqrt();
             let lfv_yz = (f64::powf(lfv_y, 2.0) + f64::powf(lfv_z, 2.0)).sqrt();
-            let lfv_hor = (f64::powf(lfv_x, 2.0) + f64::powf(lfv_y, 2.0)).sqrt();
+            // let lfv_hor = (f64::powf(lfv_x, 2.0) + f64::powf(lfv_y, 2.0)).sqrt();
             let lfv_magn =
                 (f64::powf(lfv_x, 2.0) + f64::powf(lfv_y, 2.0) + f64::powf(lfv_z, 2.0)).sqrt();
 
